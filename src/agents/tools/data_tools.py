@@ -434,7 +434,9 @@ class GetPricesTool(Tool):
             from .yf_resilience import live_price
             latest = prev_close = None
             session = None
-            df = fetch_history(ticker, "5d")
+            # Actual closes, not dividend-adjusted: NVIDIA's 2 Dec 2026 quote read
+            # "down 3.0%" from an adjusted $156.42 when the price fell 3.16% from $156.67.
+            df = fetch_history(ticker, "5d", auto_adjust=False, actions=True)
             if df is not None and len(df) >= 1:
                 session = quote_session(df.index, ticker)
                 # After the close Yahoo's bar for the day has no Close yet:
@@ -463,15 +465,21 @@ class GetPricesTool(Tool):
                 q["day_change_pct"] = round((latest - prev_close) / prev_close * 100, 2)
             if session and latest is not None:
                 q["latest_price_is"] = session
+            paid = df["Dividends"].iloc[-1] if df is not None and len(df) and "Dividends" in df else None
+            if paid is not None and paid == paid and float(paid) > 0:
+                q["ex_dividend"] = {"date": str(df.index[-1].date()), "amount": round(float(paid), 4),
+                                    "note": "The price drops by about the dividend on its ex-date; "
+                                            "day_change does not add it back."}
             return q
 
         def _period_stats():
             from .yf_resilience import fetch_history
             if period in ("1d", "5d"):
                 # Intraday bars for the session view.
-                df = fetch_history(ticker, period, interval="5m" if period == "1d" else "30m")
+                df = fetch_history(ticker, period, interval="5m" if period == "1d" else "30m",
+                                   auto_adjust=False)
             else:
-                df = fetch_history(ticker, period)
+                df = fetch_history(ticker, period, auto_adjust=False)
             if df is None or df.empty:
                 return None
             closes = df["Close"].dropna()

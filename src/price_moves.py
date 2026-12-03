@@ -280,6 +280,20 @@ def with_live_close(daily, live_price: Optional[float]):
     return frame if len(frame) else None
 
 
+def dividends_in(frame, since) -> List[Dict[str, Any]]:
+    """Ex-dividend days from ``since`` on, when the bars carry them (history with
+    ``actions=True``). The closes are the actual prices, adjusted for splits but
+    not for dividends, so on each of these days the price fell by about the
+    dividend holders were paid. With dividend-adjusted closes NVIDIA's 2 Dec 2026
+    session read "down 3.0%" from a $156.42 previous close, while the price fell
+    3.16% from the $156.67 everyone saw (a $0.25 dividend went ex that day)."""
+    if frame is None or "Dividends" not in frame:
+        return []
+    paid = frame["Dividends"][frame.index >= since]
+    return [{"ex_date": _day(day), "amount": round(float(amount), 4)}
+            for day, amount in paid.items() if (_finite(amount) or 0) > 0]
+
+
 def describe_move(daily, live_price: Optional[float], window: str = "1mo",
                   direction: str = "auto", history_days_requested: int = 730,
                   index_closes=None, index_name: str = "S&P 500",
@@ -321,6 +335,10 @@ def describe_move(daily, live_price: Optional[float], window: str = "1mo",
         "from_window_low": _from_extreme(scan, latest, "low"),
         "biggest_days": biggest_days(frame, sessions, session_open=session_open),
     }
+    # From the window's first session that moved: scan[0] is only its starting close.
+    dividends = dividends_in(frame, scan.index[1] if len(scan) > 1 else scan.index[0])
+    if dividends:
+        out["dividends"] = dividends
     if today_missing:
         # Today's bar has no close and no live price came back: the figures
         # above end at the previous session, so do not call it today's move.
