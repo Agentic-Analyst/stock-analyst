@@ -84,6 +84,20 @@ def market_index(ticker: str) -> tuple:
     return ("^GSPC", "S&P 500")
 
 
+def own_calendar(ticker: str, index_symbol: str) -> bool:
+    """Whether the benchmark trades on the listing's own calendar, so its dates
+    show which sessions the listing is missing: a home-market index, Bitcoin for
+    a coin, the S&P 500 for a US line; not the S&P 500 standing in for a market
+    with no index here (other holidays would read as missing sessions)."""
+    if ticker.endswith("-USD"):
+        return index_symbol == "BTC-USD"
+    if ticker.startswith("^") or "=" in ticker:     # an index, future or currency: its own days
+        return ticker == index_symbol
+    if index_symbol != "^GSPC":
+        return True
+    return "." not in ticker
+
+
 def _identity(ticker: str) -> Dict[str, Any]:
     """Name, currency, sector, industry, exchange time zone and quote type, from one lookup."""
     try:
@@ -222,11 +236,14 @@ class ExplainPriceMoveTool(Tool):
         last_session = str(daily.index[-1].date()) if daily is not None and len(daily) else ""
 
         from src.price_moves import day_change, describe_move, index_change
+        calendar = ([str(stamp.date()) for stamp in market.index]
+                    if market is not None and own_calendar(ticker, index_symbol) else None)
         move = describe_move(daily, live, window=window, direction=direction,
                              history_days_requested=_HISTORY_DAYS,
                              index_closes=None if market is None else market["Close"],
                              index_name=index_name,
-                             session_open=session_open(last_session, exchange_tz))
+                             session_open=session_open(last_session, exchange_tz),
+                             calendar=calendar)
         if not move:
             return tool_error(f"No price history for {ticker} right now.", ticker=ticker)
 
@@ -295,6 +312,9 @@ class ExplainPriceMoveTool(Tool):
             "(volume_vs_average 2+ means heavy trading); news.by_session lists articles under the "
             "first session they could have moved (after-close news moves the next session unless it "
             "looks back at the day); news.coverage is the span of days the news feed reaches; "
+            "price_gaps lists sessions the price feed has no close for: a change across one compares "
+            "the closes on either side, and day_change_pct is null (see day_change_note) when the "
+            "latest session follows one. "
             "Prices are actual closes (adjusted for splits, not for dividends); dividends lists the "
             "window's ex-dividend days, on which the price drops by about the dividend paid to holders. "
             "market_same_dates_pct and the sector fund's same-dates/today moves separate a "

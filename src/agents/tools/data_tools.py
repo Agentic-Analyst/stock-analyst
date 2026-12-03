@@ -443,12 +443,17 @@ class GetPricesTool(Tool):
                 # the last valid close is then the PREVIOUS close, and the
                 # latest price is the live one.
                 latest, prev_close = latest_and_previous_close(df["Close"])
-                if latest is None and prev_close is not None:
+                # The evening bar has no close: the price now is the live one or
+                # unknown, never an older close (after missing sessions the
+                # previous close is unknown too, and fetch_spot's last resort
+                # would return the close before the gap).
+                if latest is None and (prev_close is not None or df["Close"].isna().iloc[-1]):
                     latest = live_price(ticker)
                     if latest is None:
                         # No live price: report no change rather than the
                         # previous close as today's price (a 0.0% day).
-                        return {"latest_price": None, "previous_close": round(prev_close, 2),
+                        return {"latest_price": None,
+                                "previous_close": round(prev_close, 2) if prev_close is not None else None,
                                 "note": "Today's price is not available yet; previous_close is the last close."}
             if latest is None:
                 latest = fetch_spot(ticker)
