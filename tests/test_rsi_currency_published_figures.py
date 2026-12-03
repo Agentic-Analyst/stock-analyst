@@ -62,7 +62,7 @@ def test_rsi_edges():
 def test_the_technicals_tool_reports_wilders_rsi(monkeypatch):
     import src.agents.tools.yf_resilience as yf_resilience
     frame = pd.DataFrame({"Close": CHARTSCHOOL_CLOSES})
-    monkeypatch.setattr(yf_resilience, "fetch_history", lambda ticker, period: frame)
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda ticker, period, **settings: frame)
     body = json.loads(asyncio.run(GetTechnicalsTool().execute("TEST")).split("\n", 1)[-1])
     assert body["rsi_14"] == 37.8
 
