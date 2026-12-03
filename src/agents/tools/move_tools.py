@@ -19,6 +19,10 @@ from .base import Tool, tool_error, tool_ok
 from .crypto_utils import is_crypto_symbol, normalize_crypto_symbol
 
 _HISTORY = "2y"
+# Actual closes (split-adjusted, dividends not added back) with the dividends
+# alongside: yfinance's default adjusted closes made a dividend day's fall look
+# smaller than the price change people saw (NVIDIA, 2 Dec 2026).
+_PLAIN = {"auto_adjust": False, "actions": True}
 _HISTORY_DAYS = 730
 _NEWS_LEAD_DAYS = 3
 
@@ -140,7 +144,7 @@ def _live_frame(symbol: str):
     """Daily bars with today's live price in place of a missing evening close."""
     from src.price_moves import with_live_close
     from .yf_resilience import fetch_history
-    frame = fetch_history(symbol, _HISTORY)
+    frame = fetch_history(symbol, _HISTORY, **_PLAIN)
     if frame is None:
         return None
     return with_live_close(frame, _live_price(symbol))
@@ -207,7 +211,7 @@ class ExplainPriceMoveTool(Tool):
 
         index_symbol, index_name = market_index(ticker)
         daily, live, market, identity = await asyncio.gather(
-            asyncio.to_thread(fetch_history, ticker, _HISTORY),
+            asyncio.to_thread(fetch_history, ticker, _HISTORY, **_PLAIN),
             asyncio.to_thread(_live_price, ticker),
             asyncio.to_thread(_live_frame, index_symbol),
             asyncio.to_thread(_identity, ticker),
@@ -250,6 +254,9 @@ class ExplainPriceMoveTool(Tool):
             asyncio.to_thread(announcements_for_move, ticker, start, end, sessions),
         )
         payload: Dict[str, Any] = {"ticker": ticker, **move}
+        if payload.get("dividends") and currency != "USD":
+            from src.price_moves import hide_dividend_amount
+            payload["dividends"] = [hide_dividend_amount(d) for d in payload["dividends"]]
         if name:
             payload["company"] = name
         if currency:
@@ -288,6 +295,8 @@ class ExplainPriceMoveTool(Tool):
             "(volume_vs_average 2+ means heavy trading); news.by_session lists articles under the "
             "first session they could have moved (after-close news moves the next session unless it "
             "looks back at the day); news.coverage is the span of days the news feed reaches; "
+            "Prices are actual closes (adjusted for splits, not for dividends); dividends lists the "
+            "window's ex-dividend days, on which the price drops by about the dividend paid to holders. "
             "market_same_dates_pct and the sector fund's same-dates/today moves separate a "
             "stock-specific move from the market's or the sector's (episode.stock_vs_market and "
             "market_today.stock_vs_index_today say it in words; use them); from_window_high is the fall "

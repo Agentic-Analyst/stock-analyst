@@ -422,7 +422,9 @@ def test_the_tool_reads_news_and_filings_for_the_sessions_that_moved(monkeypatch
     sp500.iloc[-1, sp500.columns.get_loc("Close")] = np.nan
     smh = sp500.copy()
     frames = {"CBRS": evening, "^GSPC": sp500, "SMH": smh}
-    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: frames[symbol])
+    fetched = []
+    monkeypatch.setattr(yf_resilience, "fetch_history",
+                        lambda symbol, period, **k: (fetched.append((symbol, k)), frames[symbol])[1])
     monkeypatch.setattr(move_tools, "_live_price", lambda t: {"CBRS": 167.92, "^GSPC": 5940.0, "SMH": 297.0}[t])
     monkeypatch.setattr(move_tools, "_identity", lambda t: {
         "name": "Cerebras Systems Inc.", "currency": "USD", "sector": "Technology",
@@ -450,6 +452,10 @@ def test_the_tool_reads_news_and_filings_for_the_sessions_that_moved(monkeypatch
     assert asked["tz"] == "America/New_York" and asked["require_name"]
     assert out["sector_fund"]["symbol"] == "SMH" and "SMH_today_pct" in out["market_today"]
     assert out["from_window_high"]["date"] == "2026-09-22"
+    # Actual prices with dividends alongside, for the stock, the market and the sector fund.
+    assert sorted(symbol for symbol, _ in fetched) == ["CBRS", "SMH", "^GSPC"]
+    assert all(k == {"auto_adjust": False, "actions": True} for _, k in fetched)
+    assert "not for dividends" in out["how_to_read"]
 
 
 def test_each_listing_is_measured_against_its_own_market():
@@ -515,3 +521,76 @@ def test_the_agent_is_told_to_explain_the_move_not_todays_tick():
     assert "call `explain_price_move`" in SYSTEM_PROMPT
     assert "Never call a Form 144 a sale" in SYSTEM_PROMPT
     assert 'Do not ask "today or since the IPO?"' in SYSTEM_PROMPT
+
+
+def test_a_dividend_day_shows_the_price_change_and_the_dividend_beside_it():
+    # NVIDIA, 2 Dec 2026: $0.25 went ex. The price fell 3.16% ($156.67 to $151.72); adjusted
+    # closes had read "down 3.0%" from $156.42.
+    days = ["2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27",
+            "2026-11-30", "2026-12-01", "2026-12-02"]
+    closes = [135.20, 125.33, 140.10, 146.00, 148.10, 150.49, 152.55, 156.67, 151.72]
+    daily = _daily(closes=closes, days=days, volumes=[1e8] * 9)
+    daily["Dividends"] = [0.0] * 8 + [0.25]
+    out = price_moves.describe_move(daily, None, window="5d")
+    assert out["previous_close"] == 156.67 and out["day_change_pct"] == -3.16
+    assert out["dividends"] == [{"ex_date": "2026-12-02", "amount": 0.25}]
+    def paid_on(day):
+        frame = daily.copy()
+        frame["Dividends"] = [0.25 if d == day else 0.0 for d in days]
+        return frame
+    # The 5-session window runs from the 24 Nov close: 25 Nov is its first move, 24 Nov only its start.
+    assert price_moves.describe_move(paid_on("2026-11-25"), None, window="5d")["dividends"] == [
+        {"ex_date": "2026-11-25", "amount": 0.25}]
+    assert "dividends" not in price_moves.describe_move(paid_on("2026-11-24"), None, window="5d")
+    assert price_moves.describe_move(paid_on("2026-11-24"), None, window="1mo")["dividends"] == [
+        {"ex_date": "2026-11-24", "amount": 0.25}]
+    assert "dividends" not in price_moves.describe_move(daily.drop(columns="Dividends"), None, window="5d")
+    nan = daily.copy()
+    nan["Dividends"] = np.nan
+    assert "dividends" not in price_moves.describe_move(nan, None, window="5d")
+
+
+def test_the_price_quote_uses_actual_closes_and_names_the_dividend(monkeypatch):
+    days = ["2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+    daily = _daily(closes=[148.10, 150.49, 152.55, 156.67, 151.72], days=days, volumes=[1e8] * 5)
+    daily["Dividends"] = [0.0] * 4 + [0.25]
+    calls = []
+    monkeypatch.setattr(yf_resilience, "fetch_history",
+                        lambda symbol, period, **k: (calls.append((period, k)), daily)[1])
+    monkeypatch.setattr(data_tools, "listing_identity", lambda t: ("NVIDIA Corporation", "USD"))
+    out = json.loads(asyncio.run(data_tools.GetPricesTool().execute("NVDA", period="1mo")))
+    assert out["previous_close"] == 156.67 and out["day_change_pct"] == -3.16
+    assert out["ex_dividend"]["date"] == "2026-12-02" and out["ex_dividend"]["amount"] == 0.25
+    assert calls and all(k.get("auto_adjust") is False for _, k in calls)
+    assert any(k.get("actions") is True for p, k in calls if p == "5d")
+    daily["Dividends"] = 0.0
+    assert "ex_dividend" not in json.loads(asyncio.run(data_tools.GetPricesTool().execute("NVDA", period="1mo")))
+
+
+def test_a_dividend_amount_is_shown_only_for_a_dollar_listing(monkeypatch):
+    # Yahoo quotes London lines in pence but often gives the dividend in pounds (review, 2 Dec 2026).
+    days = ["2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+    daily = _daily(closes=[430.0, 431.0, 432.0, 433.0, 425.0], days=days, volumes=[1e6] * 5)
+    daily["Dividends"] = [0.0] * 4 + [0.08]
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: daily)
+    monkeypatch.setattr(move_tools, "_live_price", lambda t: None)
+    monkeypatch.setattr(company_news, "news_for_move", lambda *a: {"source": "test", "by_session": []})
+    monkeypatch.setattr(sec_activity, "filing_activity", lambda t, s, e: None)
+    for currency, amount in (("GBp", None), ("USD", 0.08)):
+        monkeypatch.setattr(move_tools, "_identity", lambda t, c=currency: {
+            "name": "Example plc", "currency": c, "exchange_tz": "Europe/London", "quote_type": "EQUITY"})
+        monkeypatch.setattr(data_tools, "listing_identity", lambda t, c=currency: ("Example plc", c))
+        moved = json.loads(asyncio.run(move_tools.ExplainPriceMoveTool().execute("EXM.L", window="5d")))
+        assert moved["dividends"][0]["ex_date"] == "2026-12-02" and moved["dividends"][0]["amount"] == amount
+        quoted = json.loads(asyncio.run(data_tools.GetPricesTool().execute("EXM.L", period="1mo")))
+        assert quoted["ex_dividend"]["date"] == "2026-12-02" and quoted["ex_dividend"]["amount"] == amount
+        assert ("amount_note" in quoted["ex_dividend"]) == (amount is None)
+
+
+def test_the_technicals_use_the_same_actual_closes_as_the_quote(monkeypatch):
+    calls = []
+    frame = _daily(first=311.07)                                   # 85 sessions: technicals need 30+
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: (calls.append(k), frame)[1])
+    monkeypatch.setattr(yf_resilience, "live_price", lambda t: None)
+    tech = json.loads(asyncio.run(data_tools.GetTechnicalsTool().execute("CBRS")))
+    assert tech["status"] == "ok" and calls and all(k.get("auto_adjust") is False for k in calls)

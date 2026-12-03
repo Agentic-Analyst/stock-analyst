@@ -1703,8 +1703,8 @@ async def market_evidence(ticker: str, state=None) -> dict:
         evidence["price"] = price
     technical = body(technicals, _TECHNICAL_KEYS)
     if technical:
-        # The technicals are computed on the price series get_prices returns,
-        # in the same (quote) currency.
+        # The technicals are computed on the price series get_prices returns
+        # (actual closes, not dividend-adjusted), in the same (quote) currency.
         if price and price.get("currency"):
             technical["currency"] = price["currency"]
         evidence["technicals"] = technical
