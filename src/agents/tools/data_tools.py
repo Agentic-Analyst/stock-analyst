@@ -506,9 +506,12 @@ class GetPricesTool(Tool):
             asyncio.to_thread(listing_identity, ticker),
         )
         name, currency = identity
+        from src.price_moves import hide_dividend_amount
         if quote.get("latest_price") is None and not stats:
             return tool_error(f"No price data for {ticker} right now.", ticker=ticker)
         payload = {"ticker": ticker, "period": period, **quote}
+        if "ex_dividend" in payload and currency != "USD":
+            payload["ex_dividend"] = hide_dividend_amount(payload["ex_dividend"])
         if name:
             # Named explicitly so a wrong-ticker guess is visible in the result.
             payload["company"] = name
@@ -621,7 +624,9 @@ class GetTechnicalsTool(Tool):
         def _calc():
             from src.price_moves import with_live_close
             from .yf_resilience import fetch_history, live_price
-            df = fetch_history(ticker, "1y")
+            # Actual closes, the same series get_prices reports (valuation evidence
+            # puts the two side by side).
+            df = fetch_history(ticker, "1y", auto_adjust=False)
             if df is None or df.empty or len(df) < 30:
                 return None
             if df["Close"].isna().iloc[-1]:

@@ -254,6 +254,9 @@ class ExplainPriceMoveTool(Tool):
             asyncio.to_thread(announcements_for_move, ticker, start, end, sessions),
         )
         payload: Dict[str, Any] = {"ticker": ticker, **move}
+        if payload.get("dividends") and currency != "USD":
+            from src.price_moves import hide_dividend_amount
+            payload["dividends"] = [hide_dividend_amount(d) for d in payload["dividends"]]
         if name:
             payload["company"] = name
         if currency:

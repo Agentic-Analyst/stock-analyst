@@ -294,6 +294,16 @@ def dividends_in(frame, since) -> List[Dict[str, Any]]:
             for day, amount in paid.items() if (_finite(amount) or 0) > 0]
 
 
+def hide_dividend_amount(dividend: Dict[str, Any]) -> Dict[str, Any]:
+    """A dividend outside a US-dollar listing keeps its date but not its amount:
+    Yahoo quotes London, Johannesburg and Tel Aviv lines in pence or cents
+    (GBp, ZAc, ILA) but often gives their dividends in pounds, rand or shekels,
+    and dividends paid in another currency are not converted, so the amount
+    could be a hundred times off against the price."""
+    return {**dividend, "amount": None,
+            "amount_note": "not shown: Yahoo may give it in a different unit from the price"}
+
+
 def describe_move(daily, live_price: Optional[float], window: str = "1mo",
                   direction: str = "auto", history_days_requested: int = 730,
                   index_closes=None, index_name: str = "S&P 500",

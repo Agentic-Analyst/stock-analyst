@@ -565,3 +565,32 @@ def test_the_price_quote_uses_actual_closes_and_names_the_dividend(monkeypatch):
     assert any(k.get("actions") is True for p, k in calls if p == "5d")
     daily["Dividends"] = 0.0
     assert "ex_dividend" not in json.loads(asyncio.run(data_tools.GetPricesTool().execute("NVDA", period="1mo")))
+
+
+def test_a_dividend_amount_is_shown_only_for_a_dollar_listing(monkeypatch):
+    # Yahoo quotes London lines in pence but often gives the dividend in pounds (review, 2 Dec 2026).
+    days = ["2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+    daily = _daily(closes=[430.0, 431.0, 432.0, 433.0, 425.0], days=days, volumes=[1e6] * 5)
+    daily["Dividends"] = [0.0] * 4 + [0.08]
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: daily)
+    monkeypatch.setattr(move_tools, "_live_price", lambda t: None)
+    monkeypatch.setattr(company_news, "news_for_move", lambda *a: {"source": "test", "by_session": []})
+    monkeypatch.setattr(sec_activity, "filing_activity", lambda t, s, e: None)
+    for currency, amount in (("GBp", None), ("USD", 0.08)):
+        monkeypatch.setattr(move_tools, "_identity", lambda t, c=currency: {
+            "name": "Example plc", "currency": c, "exchange_tz": "Europe/London", "quote_type": "EQUITY"})
+        monkeypatch.setattr(data_tools, "listing_identity", lambda t, c=currency: ("Example plc", c))
+        moved = json.loads(asyncio.run(move_tools.ExplainPriceMoveTool().execute("EXM.L", window="5d")))
+        assert moved["dividends"][0]["ex_date"] == "2026-12-02" and moved["dividends"][0]["amount"] == amount
+        quoted = json.loads(asyncio.run(data_tools.GetPricesTool().execute("EXM.L", period="1mo")))
+        assert quoted["ex_dividend"]["date"] == "2026-12-02" and quoted["ex_dividend"]["amount"] == amount
+        assert ("amount_note" in quoted["ex_dividend"]) == (amount is None)
+
+
+def test_the_technicals_use_the_same_actual_closes_as_the_quote(monkeypatch):
+    calls = []
+    frame = _daily(first=311.07)                                   # 85 sessions: technicals need 30+
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: (calls.append(k), frame)[1])
+    monkeypatch.setattr(yf_resilience, "live_price", lambda t: None)
+    tech = json.loads(asyncio.run(data_tools.GetTechnicalsTool().execute("CBRS")))
+    assert tech["status"] == "ok" and calls and all(k.get("auto_adjust") is False for k in calls)
