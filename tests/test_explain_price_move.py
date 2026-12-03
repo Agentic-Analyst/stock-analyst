@@ -456,6 +456,7 @@ def test_the_tool_reads_news_and_filings_for_the_sessions_that_moved(monkeypatch
     assert sorted(symbol for symbol, _ in fetched) == ["CBRS", "SMH", "^GSPC"]
     assert all(k == {"auto_adjust": False, "actions": True} for _, k in fetched)
     assert "not for dividends" in out["how_to_read"]
+    assert "price_gaps lists sessions the price feed has no close for" in out["how_to_read"]
 
 
 def test_each_listing_is_measured_against_its_own_market():
@@ -594,3 +595,239 @@ def test_the_technicals_use_the_same_actual_closes_as_the_quote(monkeypatch):
     monkeypatch.setattr(yf_resilience, "live_price", lambda t: None)
     tech = json.loads(asyncio.run(data_tools.GetTechnicalsTool().execute("CBRS")))
     assert tech["status"] == "ok" and calls and all(k.get("auto_adjust") is False for k in calls)
+
+
+# --- missing closes (SanDisk, 2 Dec 2026) -------------------------------------
+# Yahoo had no SanDisk closes from its 8-for-1 split on 20 Nov to 1 Dec. The tool
+# read 2 Dec against 19 Nov's close and called -4.58% "today"; the day fell about 1%.
+
+def _gapped(closes_until="2026-11-19", last_day="2026-12-02"):
+    days = pd.bdate_range("2026-09-01", last_day, tz="America/New_York")
+    closes = np.linspace(120.0, 94.39, len(days))
+    frame = pd.DataFrame({"Close": closes, "Volume": 5e7}, index=days)
+    frame["High"] = frame["Low"] = frame["Close"]
+    frame.loc[frame.index > pd.Timestamp(closes_until, tz="America/New_York"), "Close"] = np.nan
+    frame.loc[frame.index > pd.Timestamp(closes_until, tz="America/New_York"), ["High", "Low"]] = np.nan
+    return frame
+
+
+def test_missing_closes_are_named_and_today_s_change_is_not_guessed():
+    daily = _gapped()
+    gaps = price_moves.price_gaps(daily)
+    assert gaps == [{"from": "2026-11-20", "to": "2026-12-01", "sessions": 8, "resumes": "2026-12-02"}]
+    out = price_moves.describe_move(daily, 90.07, window="1mo")
+    assert out["latest_price"] == 90.07 and out["previous_close"] is None and out["day_change_pct"] is None
+    assert "2026-11-20" in out["day_change_note"] and "2026-12-01" in out["day_change_note"]
+    assert out["price_gaps"] == gaps
+    assert all(day["date"] != "2026-12-02" for day in out["biggest_days"])   # not one day's move
+    assert "5d" not in out["performance"]                                    # starts inside the gap
+    # The 1-month window starts 21 sessions back, not 21 closes back (the series falls, so its high is its start).
+    assert out["from_window_high"]["date"] == str(daily.index[-22].date())
+    start = daily["Close"].iloc[-22]                                         # 21 sessions back, a real close
+    assert out["performance"]["1mo"] == round((90.07 / start - 1) * 100, 2)
+    if out["episode"]:
+        sessions = [d for d in daily.index if out["episode"]["start_date"] < str(d.date()) <= out["episode"]["end_date"]]
+        assert out["episode"]["sessions"] == len(sessions)
+    # The same for the market or sector frame read beside it.
+    assert price_moves.day_change(price_moves.with_live_close(daily, 90.07)) is None
+    late = _gapped(closes_until="2026-12-01")
+    late.iloc[:10, late.columns.get_loc("Close")] = np.nan                   # rows before a first close
+    assert price_moves.price_gaps(late) == []                                # are not a gap
+    whole = _gapped(closes_until="2026-12-01")                               # no gap: unchanged behaviour
+    assert price_moves.price_gaps(whole) == []
+    assert price_moves.day_change(price_moves.with_live_close(whole, 90.07)) is not None
+    assert "price_gaps" not in price_moves.describe_move(whole, 90.07, window="1mo")
+
+
+def test_a_gap_inside_the_window_drops_only_the_day_after_it():
+    daily = _gapped(closes_until="2026-12-02")
+    daily.loc["2026-11-10":"2026-11-12", "Close"] = np.nan
+    daily.loc[pd.Timestamp("2026-11-13", tz="America/New_York"), "Close"] = 60.0   # a big jump after the gap
+    out = price_moves.describe_move(daily, None, window="1mo")
+    assert out["price_gaps"] == [{"from": "2026-11-10", "to": "2026-11-12", "sessions": 3, "resumes": "2026-11-13"}]
+    assert out["day_change_pct"] is not None and "day_change_note" not in out
+    assert all(day["date"] != "2026-11-13" for day in out["biggest_days"])
+    assert any(day["date"] == "2026-11-16" for day in out["biggest_days"])   # 60 back up: a real day
+    early = price_moves.describe_move(daily, None, window="5d")
+    assert "price_gaps" not in early                                         # outside a 5-session window
+
+
+def test_the_quote_falls_back_to_the_exchange_s_previous_close_after_a_gap(monkeypatch):
+    import sys
+    import types
+    assert price_moves.latest_and_previous_close(_gapped()["Close"]) == (None, None)
+    assert price_moves.latest_and_previous_close(_gapped()["Close"], 90.07) == (90.07, None)
+    gapped_then_close = _gapped()["Close"].copy()
+    gapped_then_close.iloc[-1] = 90.07
+    assert price_moves.latest_and_previous_close(gapped_then_close) == (90.07, None)
+    week = _gapped().iloc[-5:]
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: week)
+    monkeypatch.setattr(yf_resilience, "fetch_spot", lambda t: 90.07)
+    monkeypatch.setattr(yf_resilience, "live_price", lambda t: 90.07)
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(
+        Ticker=lambda t: types.SimpleNamespace(fast_info=types.SimpleNamespace(previous_close=90.95))))
+    monkeypatch.setattr(data_tools, "listing_identity", lambda t: ("Sandisk Corporation", "USD"))
+    out = json.loads(asyncio.run(data_tools.GetPricesTool().execute("SNDK", period="5d")))
+    assert out["latest_price"] == 90.07 and out["previous_close"] == 90.95 and out["day_change_pct"] == -0.97
+
+
+def _sandisk_as_yahoo_gives_it():
+    """Rows to 19 Nov, a blank 20 Nov (the split), then nothing until the 2 Dec evening bar."""
+    days = pd.bdate_range("2026-09-01", "2026-12-02", tz="America/New_York")
+    market = [str(d.date()) for d in days]
+    frame = _gapped()
+    absent = (frame.index > pd.Timestamp("2026-11-20", tz="America/New_York")) & \
+             (frame.index < pd.Timestamp("2026-12-02", tz="America/New_York"))
+    return frame[~absent], market
+
+
+def test_absent_sessions_are_found_from_the_market_s_own_days():
+    daily, market = _sandisk_as_yahoo_gives_it()
+    # Without the market's days only the blank row shows; the absent sessions need them.
+    assert price_moves.price_gaps(daily) == [
+        {"from": "2026-11-20", "to": "2026-11-20", "sessions": 1, "resumes": "2026-12-02"}]
+    gap = {"from": "2026-11-20", "to": "2026-12-01", "sessions": 8, "resumes": "2026-12-02"}
+    assert price_moves.price_gaps(daily, market) == [gap]
+    out = price_moves.describe_move(daily, 90.07, window="1mo", calendar=market)
+    assert out["previous_close"] is None and out["day_change_pct"] is None
+    assert "2026-11-20 to 2026-12-01" in out["day_change_note"] and out["price_gaps"] == [gap]
+    assert "5d" not in out["performance"]                                    # 5 sessions back is 24 Nov: missing
+    full = _gapped()["Close"]                                                # the same closes, by session
+    assert out["performance"]["1mo"] == round((90.07 / full.iloc[-22] - 1) * 100, 2)
+    assert out["from_window_high"]["date"] == str(full.index[-22].date())
+    if out["episode"]:
+        sessions = [d for d in market if out["episode"]["start_date"] < d <= out["episode"]["end_date"]]
+        assert out["episode"]["sessions"] == len(sessions)
+    assert price_moves.day_change(price_moves.with_live_close(daily, 90.07, market)) is None
+    # A market with the same days and no gap: nothing changes.
+    whole = _gapped(closes_until="2026-12-01")
+    assert price_moves.price_gaps(whole, market) == []
+    plain = price_moves.describe_move(whole, 90.07, window="1mo")
+    assert price_moves.describe_move(whole, 90.07, window="1mo", calendar=market) == plain
+
+
+def test_only_the_listing_s_own_market_is_used_as_its_calendar():
+    assert move_tools.own_calendar("SNDK", "^GSPC") and move_tools.own_calendar("BRK-B", "^GSPC")
+    assert move_tools.own_calendar("7203.T", "^N225") and move_tools.own_calendar("ETH-USD", "BTC-USD")
+    assert not move_tools.own_calendar("ERIC-B.ST", "^GSPC")                 # no Stockholm index here
+    assert not move_tools.own_calendar("BTC-USD", "^GSPC")                   # a coin trades on weekends
+
+
+def test_the_quote_does_not_reach_back_over_a_blank_session():
+    daily, _ = _sandisk_as_yahoo_gives_it()
+    week = daily["Close"].iloc[-3:]                                          # 19 Nov, blank 20 Nov, 2 Dec evening
+    assert price_moves.latest_and_previous_close(week, 90.07) == (90.07, None)
+    weekend = _gapped(closes_until="2026-12-02")["Close"].loc["2026-11-25":"2026-11-30"]
+    latest, previous = price_moves.latest_and_previous_close(weekend)       # Fri 27 Nov -> Mon 30 Nov
+    assert previous == float(weekend.iloc[-2])                               # a weekend is not a gap
+
+
+def test_the_tool_reads_the_market_s_days_to_find_absent_sessions(monkeypatch):
+    daily, _ = _sandisk_as_yahoo_gives_it()
+    market = _gapped(closes_until="2026-12-02")                              # the S&P 500: every session
+    frames = {"SNDK": daily, "^GSPC": market, "SMH": market}
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: frames[symbol])
+    monkeypatch.setattr(move_tools, "_live_price", lambda t: {"SNDK": 90.07}.get(t))
+    monkeypatch.setattr(move_tools, "_identity", lambda t: {
+        "name": "Sandisk Corporation", "currency": "USD", "sector": "Technology", "industry": "Semiconductors",
+        "exchange_tz": "America/New_York", "quote_type": "EQUITY"})
+    monkeypatch.setattr(company_news, "news_for_move", lambda *a: {"source": "test", "by_session": []})
+    monkeypatch.setattr(sec_activity, "filing_activity", lambda t, s, e: None)
+    out = json.loads(asyncio.run(move_tools.ExplainPriceMoveTool().execute("SNDK", window="1mo")))
+    assert out["day_change_pct"] is None
+    assert out["price_gaps"] == [{"from": "2026-11-20", "to": "2026-12-01", "sessions": 8, "resumes": "2026-12-02"}]
+    # Two absent sessions (Mon-Tue, Friday to Wednesday: 5 days) show only on the market's days.
+    short = market.drop(market.loc["2026-11-23":"2026-11-24"].index)
+    frames["SNDK"] = short
+    out = json.loads(asyncio.run(move_tools.ExplainPriceMoveTool().execute("SNDK", window="1mo")))
+    assert out["price_gaps"] == [{"from": "2026-11-23", "to": "2026-11-24", "sessions": 2, "resumes": "2026-11-25"}]
+    assert price_moves.price_gaps(short) == []
+
+
+
+def test_a_window_inside_a_gap_lists_no_days_and_names_the_gap():
+    # Review, 3 Dec 2026: a 5-session window with every session missing made biggest_days read the whole
+    # two years (iloc[-0:]) and the news search run from 14 months back.
+    daily, market = _sandisk_as_yahoo_gives_it()
+    out = price_moves.describe_move(daily, 90.07, window="5d", calendar=market)
+    assert out["biggest_days"] == [] and out["episode"] is None
+    assert out["price_gaps"] == [{"from": "2026-11-20", "to": "2026-12-01", "sessions": 8, "resumes": "2026-12-02"}]
+    assert move_tools.news_window(out)[0] >= date(2026, 11, 20)
+
+
+def test_the_year_to_date_window_counts_sessions_with_the_missing_ones():
+    days = pd.bdate_range("2025-11-03", "2026-02-27", tz="America/New_York")
+    market = [str(d.date()) for d in days]
+    frame = pd.DataFrame({"Close": np.linspace(200.0, 100.0, len(days)), "Volume": 5e7}, index=days)
+    frame["High"] = frame["Low"] = frame["Close"]
+    absent = (frame.index >= pd.Timestamp("2026-02-02", tz="America/New_York")) & \
+             (frame.index <= pd.Timestamp("2026-02-13", tz="America/New_York"))
+    out = price_moves.describe_move(frame[~absent], None, window="ytd", calendar=market)
+    assert out["from_window_high"]["date"] == "2025-12-31"                  # the year's starting close
+    assert out["price_gaps"][0]["from"] == "2026-02-02" and out["price_gaps"][0]["sessions"] == 10
+
+
+def test_without_the_market_s_days_a_long_holiday_is_not_a_gap():
+    # Second review, 3 Dec 2026: a rule on jumps between bars read Easter in Copenhagen, Christmas in
+    # Stockholm, Songkran, Eid and Silver Week (six days or more) as missing data. Only blank rows count.
+    days = pd.bdate_range("2026-03-02", "2026-04-30", tz="Europe/Copenhagen")
+    frame = pd.DataFrame({"Close": np.linspace(100.0, 110.0, len(days)), "Volume": 1e6}, index=days)
+    frame["High"] = frame["Low"] = frame["Close"]
+    easter = frame.drop(frame.loc["2026-04-02":"2026-04-06"].index)          # Wednesday to Tuesday: 6 days
+    assert price_moves.price_gaps(easter) == []
+    assert price_moves.describe_move(easter, None, window="1mo")["day_change_pct"] is not None
+    blank = frame.copy()
+    blank.loc["2026-04-14", "Close"] = np.nan
+    assert price_moves.price_gaps(blank) == [
+        {"from": "2026-04-14", "to": "2026-04-14", "sessions": 1, "resumes": "2026-04-15"}]
+
+
+def test_a_foreign_index_is_not_given_new_york_s_days(monkeypatch):
+    days = pd.bdate_range("2026-09-01", "2026-12-02", tz="America/New_York")
+    us = pd.DataFrame({"Close": np.linspace(6000.0, 6800.0, len(days)), "Volume": 1e9}, index=days)
+    us["High"] = us["Low"] = us["Close"]
+    nikkei = us.drop(us.loc["2026-11-03":"2026-11-03"].index) * 10          # Culture Day: Tokyo shut
+    nikkei["Volume"] = 1e9
+    frames = {"^N225": nikkei, "^GSPC": us}
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: frames[symbol])
+    monkeypatch.setattr(move_tools, "_live_price", lambda t: None)
+    monkeypatch.setattr(move_tools, "_identity", lambda t: {
+        "name": "Nikkei 225", "currency": "JPY", "exchange_tz": "Asia/Tokyo", "quote_type": "INDEX"})
+    monkeypatch.setattr(company_news, "news_for_move", lambda *a: {"source": "test", "by_session": []})
+    monkeypatch.setattr(sec_activity, "filing_activity", lambda t, s, e: None)
+    out = json.loads(asyncio.run(move_tools.ExplainPriceMoveTool().execute("^N225", window="3mo")))
+    assert "price_gaps" not in out and out["day_change_pct"] is not None
+
+
+def test_a_gap_before_an_evening_bar_without_a_live_price_ends_at_the_last_close():
+    # No live price: the figures end at 19 Nov, and absent sessions after it are not added beyond it.
+    daily, market = _sandisk_as_yahoo_gives_it()
+    out = price_moves.describe_move(daily, None, window="1mo", calendar=market)
+    closes = _gapped()["Close"].dropna()                                    # to 19 Nov, every session
+    assert out["as_of_session"] == "2026-11-19" and out["latest_price"] == round(closes.iloc[-1], 2)
+    assert out["day_change_pct"] == round((closes.iloc[-1] / closes.iloc[-2] - 1) * 100, 2)
+    assert out["performance"]["5d"] == round((closes.iloc[-1] / closes.iloc[-6] - 1) * 100, 2)
+
+
+def test_an_index_or_a_future_is_not_read_on_new_york_s_days():
+    # Review: ^N225 mapped to the S&P 500 and every Japanese holiday read as a missing session.
+    for ticker in ("^N225", "^FTSE", "^HSI", "ES=F", "EURUSD=X"):
+        assert not move_tools.own_calendar(ticker, move_tools.market_index(ticker)[0])
+    assert move_tools.own_calendar("^GSPC", "^GSPC")
+
+
+def test_the_evening_quote_after_a_gap_never_shows_an_old_close_as_today_s(monkeypatch):
+    # Review: with the previous close unknown and no live price, fetch_spot's last resort is the close before
+    # the gap, shown as today's price.
+    import sys
+    import types
+    daily, _ = _sandisk_as_yahoo_gives_it()
+    week = daily.iloc[-3:]                                                   # 19 Nov, blank 20 Nov, blank 2 Dec
+    monkeypatch.setattr(yf_resilience, "fetch_history", lambda symbol, period, **k: week)
+    monkeypatch.setattr(yf_resilience, "live_price", lambda t: None)
+    monkeypatch.setattr(yf_resilience, "fetch_spot", lambda t: 94.39)        # the stale close
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(
+        Ticker=lambda t: types.SimpleNamespace(fast_info=types.SimpleNamespace(previous_close=None))))
+    monkeypatch.setattr(data_tools, "listing_identity", lambda t: ("Sandisk Corporation", "USD"))
+    out = json.loads(asyncio.run(data_tools.GetPricesTool().execute("SNDK", period="5d")))
+    assert out.get("latest_price") is None and out.get("day_change_pct") is None
