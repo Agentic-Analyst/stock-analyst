@@ -168,6 +168,112 @@ def sec_twelve_month_revenue(ticker: str) -> Optional[Dict[str, Any]]:
     return result
 
 
+# Total revenue as Yahoo's "Total Revenue" reported it: net of excise and other taxes collected for governments. Per
+# period the first tag here that has a figure wins, so a company that files both keeps its net sales (Brown-Forman
+# FY2026: net sales $3.928B under Revenues, gross sales $5.082B including excise taxes).
+_TOTAL_REVENUE_TAGS = (
+    "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "SalesRevenueNet",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    # Brokers: Interactive Brokers' total (Yahoo's twelve-month $7.06B) is revenue net of interest expense, while
+    # Yahoo's Operating Revenue for it ($11.16B) is before interest expense.
+    "RevenuesNetOfInterestExpense",
+)
+
+
+class SecUnavailable(Exception):
+    """The SEC could not be read (not the same as a company not filing a figure, which is a 404)."""
+
+
+def _concept_facts(cik: int, tag: str, unit: str) -> List[Dict[str, Any]]:
+    """A tag's facts in ``unit``: [] when the company does not file the tag (the SEC answers 404); raises
+    SecUnavailable when the SEC could not be read, so a failed request is never read as "not filed" (a reviewer
+    showed NetApp's revenue turning 10% short when its one matching tag failed to load)."""
+    name = f"sec_concept_{cik}_{tag}"
+    data = _sec_json(_CONCEPT_URL.format(cik=cik, tag=tag), name)
+    if data is None:
+        from src.agents.fm import netcache
+        cached = netcache.cache_get(name, _CACHE_SECONDS)
+        if isinstance(cached, dict) and cached.get("missing"):
+            return []
+        raise SecUnavailable(tag)
+    return ((data.get("units") or {}).get(unit)) or []
+
+
+def sec_revenue_series(ticker: str) -> Dict[str, Dict[str, Any]]:
+    """{tag: {"annual": {end: figure}, "quarterly": {end: figure}, "ttm": twelve_months(...) or None}} for each revenue
+    tag the company files, in _TOTAL_REVENUE_TAGS order (US filers; {} otherwise). Raises SecUnavailable when any
+    tag could not be read: a partial picture could pick the wrong tag."""
+    cik = _cik(ticker)
+    if not cik:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for tag in _TOTAL_REVENUE_TAGS:
+        facts = _concept_facts(cik, tag, "USD")
+        if facts:
+            quarters = quarters_from_facts(facts)
+            out[tag] = {"annual": years_from_facts(facts), "quarterly": {e: r[0] for e, r in quarters.items()},
+                        "ttm": twelve_months(quarters)}
+    return out
+
+
+def year_spans(facts: Iterable[Dict[str, Any]]) -> Dict[date, Tuple[float, str]]:
+    """{fiscal year end: (full-year figure, date filed)} from XBRL facts; the latest-filed value of each span wins."""
+    spans: Dict[Tuple[date, date], Tuple[float, str]] = {}
+    for fact in facts or []:
+        start, end, value = _date(fact.get("start")), _date(fact.get("end")), _number(fact.get("val"))
+        if start is None or end is None or value is None or not 350 <= (end - start).days <= 380:
+            continue
+        filed = str(fact.get("filed") or "")
+        if (start, end) not in spans or filed >= spans[(start, end)][1]:
+            spans[(start, end)] = (value, filed)
+    return {end: row for (_, end), row in spans.items()}
+
+
+def years_from_facts(facts: Iterable[Dict[str, Any]]) -> Dict[date, float]:
+    """{fiscal year end: full-year figure} from XBRL facts; the latest-filed value of each span wins."""
+    return {end: value for end, (value, _) in year_spans(facts).items()}
+
+
+# Per-share lines Yahoo also stopped sending on 7 Dec 2026, with the SEC tags and unit that hold them.
+SEC_PER_SHARE_LINES = {
+    # Smucker files one combined count when basic and diluted are equal.
+    "Diluted Average Shares": (("WeightedAverageNumberOfDilutedSharesOutstanding",
+                                "WeightedAverageNumberOfShareOutstandingBasicAndDiluted"), "shares"),
+    "Basic Average Shares": (("WeightedAverageNumberOfSharesOutstandingBasic",
+                              "WeightedAverageNumberOfShareOutstandingBasicAndDiluted"), "shares"),
+    "Diluted EPS": (("EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted"), "USD/shares"),
+    "Basic EPS": (("EarningsPerShareBasic", "EarningsPerShareBasicAndDiluted"), "USD/shares"),
+}
+
+
+def sec_figures_by_period(ticker: str, tags: Iterable[str], unit: str, fourth_quarter: bool = False,
+                          with_filed: bool = False) -> Dict[str, Dict[date, List[Any]]]:
+    """A US filer's reported figures for ``tags`` by fiscal year and by quarter, keyed by period end, one figure per
+    tag in tag order ({} for a company with no SEC number; raises SecUnavailable when the SEC could not be read);
+    with ``with_filed`` each is (figure, date filed), which per-share
+    figures need: a filing made before a stock split reports them unadjusted. Quarters are the filings' own
+    three-month spans; with ``fourth_quarter`` the fourth is the year less the other three (right for sums such as
+    revenue, wrong for per-share figures)."""
+    cik = _cik(ticker)
+    if not cik:
+        return {}
+    annual: Dict[date, List[float]] = {}
+    quarterly: Dict[date, List[float]] = {}
+    for tag in tags:
+        facts = _concept_facts(cik, tag, unit)                 # raises SecUnavailable when the SEC failed
+        for end, (value, filed) in year_spans(facts).items():
+            annual.setdefault(end, []).append((value, filed) if with_filed else value)
+        quarters = (quarters_from_facts(facts) if fourth_quarter else
+                    {end: row for end, row in quarters_from_facts(facts).items()
+                     if any(_date(f.get("end")) == end and _date(f.get("start")) and
+                            80 <= (end - _date(f.get("start"))).days <= 100 for f in facts)})
+        for end, row in quarters.items():
+            quarterly.setdefault(end, []).append((row[0], row[2]) if with_filed else row[0])
+    return {"annual": annual, "quarterly": quarterly}
+
+
 def sec_results_after(ticker: str, period_end: date) -> Optional[Dict[str, Any]]:
     """A results release (8-K item 2.02) filed for a quarter after ``period_end``, or None."""
     cik = _cik(ticker)

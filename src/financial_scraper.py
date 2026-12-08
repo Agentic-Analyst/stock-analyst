@@ -14,7 +14,7 @@ for financial modeling and analysis.
 from __future__ import annotations
 import os, json, argparse, pathlib, time, math
 from datetime import datetime, date, timezone
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Tuple, Union
 import pandas as pd
 import numpy as np
 
@@ -361,7 +361,9 @@ class FinancialScraper:
         self.scraped_statements = 0
         self.failed_statements = 0
         self.data_points_extracted = 0
-        
+        # Income-statement lines VYNN filled in, by line and period, and from what (complete_income_statement).
+        self.income_fills: Dict[str, Dict[str, str]] = {}
+
         # Yahoo Finance ticker object
         self.yf_ticker = yf.Ticker(self.ticker)
 
@@ -640,8 +642,8 @@ class FinancialScraper:
             else:
                 financials = self.yf_ticker.quarterly_financials
             
-            cleaned_data = self._clean_financial_data(financials)
-            
+            cleaned_data = self.complete_income_statement(self._clean_financial_data(financials), quarterly=not annual)
+
             if cleaned_data:
                 self.scraped_statements += 1
                 self._log("info", f"✅ Income statement: {len(cleaned_data)} periods extracted")
@@ -690,6 +692,311 @@ class FinancialScraper:
             self.failed_statements += 1
             return {}
     
+    @staticmethod
+    def _finite(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    @staticmethod
+    def _near(figures: Optional[Dict[date, Any]], period: Any) -> Any:
+        """The figure whose period end is nearest ``period`` and within 10 days of it, or None. Yahoo dates periods
+        to the month end, the SEC to the fiscal week end (NVIDIA: 31 and 25 Jan)."""
+        try:
+            end = date.fromisoformat(str(period)[:10])
+        except ValueError:
+            return None
+        if not figures:
+            return None
+        nearest = min(figures, key=lambda d: abs((d - end).days))
+        return figures[nearest] if abs((nearest - end).days) <= 10 else None
+
+    @staticmethod
+    def fill_total_revenue(statement: Dict[str, Any], series: Optional[Dict[str, Dict[date, float]]] = None,
+                           definition: Optional[str] = None) -> Dict[str, str]:
+        """Fill ``Total Revenue`` where Yahoo's statement lacks it; returns {period: what it came from}.
+
+        From 7 Dec 2026 Yahoo sent no "Total Revenue" for any company (only "Operating Revenue"), and every model
+        failed closed: the Assumptions tab could not find the row. Only periods where Yahoo still has Operating
+        Revenue are filled (the periods it had a total for). Yahoo's own figure there is Operating Revenue less
+        Excise Taxes when Yahoo lists them (Brown-Forman: exactly its old total). ``series`` holds the company's SEC
+        revenue figures by tag ({tag: {period end: figure}}, US filers, in preference order).
+
+        One source fills the whole statement, so no history mixes two definitions of revenue (Autodesk's newest
+        year, before its annual report, would otherwise come from Operating Revenue, 6% short, and the years before
+        from the SEC, reading its growth as 10.5% instead of 17.5%):
+
+        - ``definition`` (from revenue_definition: the series that adds up to Yahoo's own twelve-month total) wins:
+          "yahoo" fills every period with Yahoo's own figure; an SEC tag fills every period it has, and a period it
+          lacks stays empty;
+        - else Yahoo's own figure, when an SEC figure confirms it within 0.5% in every period (NetApp: its second
+          revenue tag does, though its first is 10% short). The figure including excise taxes confirms a period
+          only when the company files no net figure for it;
+        - else one SEC tag that has every period, each within 25% of Yahoo's (Autodesk, Meta, Deere's headline);
+        - else each period's first net SEC figure, when every period has one within 25% (Brown-Forman's older years
+          sit under an older tag);
+        - else Yahoo's own figure everywhere, marked as not confirmed.
+
+        Across 33 companies and 132 company-years VYNN had saved before 7 Dec 2026, this matched Yahoo's old total
+        within 0.1% for 128 (the other four are Deere's own headline total, 2.5% above Yahoo's). An existing Total
+        Revenue is never overwritten.
+        """
+        finite = FinancialScraper._finite
+        near = FinancialScraper._near
+        targets = []
+        for period, row in (statement or {}).items():
+            if not isinstance(row, dict) or finite(row.get("Total Revenue")):
+                continue
+            operating, excise = row.get("Operating Revenue"), row.get("Excise Taxes")
+            if not finite(operating) or operating <= 0:
+                continue
+            derived, label = float(operating), "operating revenue"
+            if finite(excise) and 0 < excise < operating:
+                derived, label = float(operating) - float(excise), "operating revenue less excise taxes"
+            targets.append((str(period), row, derived, label))
+        if not targets:
+            return {}
+        series = series or {}
+        gross = "RevenueFromContractWithCustomerIncludingAssessedTax"
+
+        def at(tag: str, period: str) -> Optional[float]:
+            value = near(series.get(tag), period)
+            return float(value) if finite(value) and value > 0 else None
+
+        def net(period: str) -> List[float]:
+            figures = [at(tag, period) for tag in series if tag != gross]
+            figures = [v for v in figures if v is not None]
+            return figures or ([at(gross, period)] if at(gross, period) is not None else [])
+
+        filled: Dict[str, str] = {}
+
+        def put(choose) -> Dict[str, str]:
+            for period, row, derived, label in targets:
+                value, source = choose(period, derived, label)
+                if value is not None:
+                    row["Total Revenue"] = value
+                    filled[period] = source
+            return filled
+
+        if definition == "yahoo":
+            return put(lambda p, d, l: (d, l + ", matching Yahoo's twelve-month total"))
+        if definition:
+            return put(lambda p, d, l: (at(definition, p), f"sec filing ({definition}), matching Yahoo's "
+                                                           f"twelve-month total"))
+        if all(any(abs(v - d) <= 0.005 * d for v in net(p)) for p, _, d, _ in targets):
+            return put(lambda p, d, l: (d, l + ", confirmed by sec filings"))
+        for tag in series:
+            if all(at(tag, p) is not None and abs(at(tag, p) - d) <= 0.25 * d for p, _, d, _ in targets):
+                return put(lambda p, d, l, tag=tag: (at(tag, p), f"sec filing ({tag})"))
+        if all(net(p) and abs(net(p)[0] - d) <= 0.25 * d for p, _, d, _ in targets):
+            return put(lambda p, d, l: (net(p)[0], "sec filing"))
+        return put(lambda p, d, l: (d, l + (", not confirmed by sec filings" if series else "")))
+
+    @staticmethod
+    def below_operating_income(statement: Dict[str, Any], figures: Dict[date, float]) -> bool:
+        """Whether any period's figure (matched by period end within 10 days) is below that period's positive
+        Operating Income, which revenue never is."""
+        finite = FinancialScraper._finite
+        for period, row in (statement or {}).items():
+            income = (row or {}).get("Operating Income") if isinstance(row, dict) else None
+            if not finite(income) or income <= 0:
+                continue
+            try:
+                end = date.fromisoformat(str(period)[:10])
+            except ValueError:
+                continue
+            near = min(figures, key=lambda d: abs((d - end).days)) if figures else None
+            if near is not None and abs((near - end).days) <= 10 and finite(figures[near]) and figures[near] < income:
+                return True
+        return False
+
+    @staticmethod
+    def revenue_definition(target: Any, target_end: Optional[date], yahoo_quarters: Dict[str, Any],
+                           sec_series: Dict[str, Dict[str, Any]]) -> Optional[str]:
+        """Which series is Yahoo's own definition of a company's revenue: of Yahoo's own figure ("yahoo": the last
+        four quarters of Operating Revenue less Excise Taxes) and each SEC tag's last twelve months, the one closest
+        to Yahoo's twelve-month total revenue (``target``, the summary's totalRevenue, still sent after 7 Dec 2026)
+        for the twelve months to ``target_end`` (its latest quarter, within 10 days), if within 1%; else None.
+        AMD, Schwab, ASML: "yahoo"; Visa: RevenueFromContractWithCustomerExcludingAssessedTax."""
+        finite = FinancialScraper._finite
+        if not finite(target) or target <= 0 or target_end is None:
+            return None
+        candidates: List[Tuple[float, str]] = []
+        dated = []
+        for period, row in (yahoo_quarters or {}).items():
+            try:
+                dated.append((date.fromisoformat(str(period)[:10]), row))
+            except ValueError:
+                continue
+        latest = sorted(dated, key=lambda item: item[0], reverse=True)[:4]
+        values = []
+        for _, row in latest:
+            operating, excise = (row or {}).get("Operating Revenue"), (row or {}).get("Excise Taxes")
+            if finite(operating) and operating > 0:
+                values.append(float(operating) - (float(excise) if finite(excise) and 0 < excise < operating else 0.0))
+        if len(values) == 4 and abs((latest[0][0] - target_end).days) <= 10:
+            candidates.append((abs(sum(values) / float(target) - 1), "yahoo"))
+        for tag, entry in (sec_series or {}).items():
+            ttm = (entry or {}).get("ttm") or {}
+            try:
+                ttm_end = date.fromisoformat(str(ttm.get("period_end"))[:10])
+            except ValueError:
+                continue
+            if finite(ttm.get("revenue")) and abs((ttm_end - target_end).days) <= 10:
+                candidates.append((abs(float(ttm["revenue"]) / float(target) - 1), tag))
+        best = min(candidates, default=None)
+        return best[1] if best is not None and best[0] <= 0.01 else None
+
+    @staticmethod
+    def fill_ebitda(statement: Dict[str, Any]) -> Dict[str, str]:
+        """EBITDA = EBIT + Reconciled Depreciation, where Yahoo's statement lacks it (from 7 Dec 2026 Yahoo sent none).
+        Yahoo's own EBITDA equalled exactly that in all 132 company-years VYNN had saved before then. Without it,
+        Broadcom's model read its operating margin as 58.5% instead of 49.6% and valued it 19% higher. An existing
+        value is never overwritten."""
+        filled: Dict[str, str] = {}
+        for period, row in (statement or {}).items():
+            if not isinstance(row, dict) or FinancialScraper._finite(row.get("EBITDA")):
+                continue
+            ebit, depreciation = row.get("EBIT"), row.get("Reconciled Depreciation")
+            if FinancialScraper._finite(ebit) and FinancialScraper._finite(depreciation):
+                row["EBITDA"] = float(ebit) + float(depreciation)
+                filled[str(period)] = "ebit plus depreciation"
+        return filled
+
+    @staticmethod
+    def fill_from_sec(statement: Dict[str, Any], line: str, sec_figures: Optional[Dict[date, Any]],
+                      splits: Optional[List[Any]] = None) -> Dict[str, str]:
+        """``line`` (average shares, EPS) from the company's SEC figures for the same period (end within 10 days; the
+        first tag's figure), in periods where Yahoo has other figures but not this one. Yahoo's EPS is not simply net
+        income over shares (CrowdStrike, Tesla, HPE, Dell differed by 5-29%), so it is not computed.
+
+        A filing made before a stock split reports per-share figures unadjusted, while Yahoo's were adjusted: for
+        CrowdStrike the SEC's shares were a quarter and its EPS four times Yahoo's. So each figure given as (figure,
+        date filed) is adjusted for every split in ``splits`` [(date, ratio)] after its filing date: shares times the
+        ratio, EPS divided by it."""
+        filled: Dict[str, str] = {}
+        sec_figures = sec_figures or {}
+        finite = FinancialScraper._finite
+        for period, row in (statement or {}).items():
+            if not isinstance(row, dict) or finite(row.get(line)):
+                continue
+            if not (finite(row.get("Net Income")) or finite(row.get("Operating Revenue"))):
+                continue                                        # a year Yahoo has no figures for stays empty
+            try:
+                end = date.fromisoformat(str(period)[:10])
+            except ValueError:
+                continue
+            nearest = min(sec_figures, key=lambda d: abs((d - end).days)) if sec_figures else None
+            if nearest is None or abs((nearest - end).days) > 10:
+                continue
+            raw = sec_figures[nearest]
+            entries = [e if isinstance(e, tuple) else (e, None)
+                       for e in (raw if isinstance(raw, list) else [raw])]
+            entries = [(float(v), f) for v, f in entries if finite(v)]
+            if not entries:
+                continue
+            value, filed = entries[0]
+            factor = 1.0
+            if filed and splits:
+                try:
+                    filed_on = date.fromisoformat(str(filed)[:10])
+                    for when, ratio in splits:
+                        if when > filed_on and finite(ratio) and ratio > 0:
+                            factor *= float(ratio)
+                except ValueError:
+                    pass
+            value = value * factor if "Shares" in line else value / factor
+            if value > 0 or "EPS" in line:
+                row[line] = value
+                filled[str(period)] = "sec filing" + (f", adjusted for a {factor:g}-for-1 split" if factor != 1 else "")
+        return filled
+
+    @staticmethod
+    def _quiet_table(df: Any) -> Dict[str, Dict[str, Any]]:
+        """A Yahoo table as {period: {line: value}}, without _clean_financial_data's counting and status lines."""
+        if df is None or getattr(df, "empty", True):
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for column in df.columns:
+            key = column.strftime("%Y-%m-%d") if hasattr(column, "strftime") else str(column)
+            out[key] = {str(i).strip(): (None if pd.isna(v) else float(v) if isinstance(v, (int, float, np.integer,
+                        np.floating)) else v) for i, v in df[column].items()}
+        return out
+
+    def _sec_once(self, key: Any, load) -> Dict[str, Any]:
+        """An SEC lookup made once per company. After one failure no further SEC request is made for the company
+        (each can wait 10 seconds), and its lines come from Yahoo's own figures or stay empty."""
+        cache = self.__dict__.setdefault("sec_results", {})
+        if key not in cache:
+            if self.__dict__.get("sec_down"):
+                cache[key] = {}
+            else:
+                try:
+                    cache[key] = load() or {}
+                except Exception as error:
+                    self.__dict__["sec_down"] = True
+                    self._log("warning", f"SEC figures unavailable for {self.ticker} ({type(error).__name__}); "
+                                         f"using Yahoo's own lines")
+                    cache[key] = {}
+        return cache[key]
+
+    def complete_income_statement(self, statement: Dict[str, Any], quarterly: bool = False) -> Dict[str, Any]:
+        """Fill the income-statement lines Yahoo stopped sending on 7 Dec 2026 (Total Revenue, EBITDA, average
+        shares, EPS) from Yahoo's other lines and the company's SEC figures. Nothing is fetched while Yahoo sends
+        the lines. Every fill is recorded (``income_fills``, and the data summary) and logged."""
+        rows = [row for row in (statement or {}).values() if isinstance(row, dict)]
+        kind = "quarterly" if quarterly else "annual"
+        fills = self.__dict__.setdefault("income_fills", {})     # also when built without __init__ (tests)
+
+        def record(line: str, filled: Dict[str, str]) -> None:
+            if filled:
+                fills.setdefault(line, {}).update({f"{kind} {p}": s for p, s in filled.items()})
+                self._log("warning", f"Yahoo gave no {line} for {self.ticker}; filled {len(filled)} {kind} "
+                                     f"periods: {sorted(set(filled.values()))}")
+
+        from src import latest_quarter as lq
+        if any(not self._finite(r.get("Total Revenue")) and self._finite(r.get("Operating Revenue")) for r in rows):
+            series = self._sec_once("revenue", lambda: lq.sec_revenue_series(self.ticker))
+            if "revenue_definition" not in self.__dict__:      # decided once per company, for every statement
+                definition = None
+                try:
+                    info = self.yf_ticker.info or {}
+                    latest = info.get("mostRecentQuarter")
+                    target_end = datetime.fromtimestamp(int(latest), tz=timezone.utc).date() if latest else None
+                    definition = self.revenue_definition(info.get("totalRevenue"), target_end,
+                                                         self._quiet_table(self.yf_ticker.quarterly_financials), series)
+                except Exception as error:
+                    self._log("warning", f"Revenue definition not checked for {self.ticker}: {type(error).__name__}")
+                if definition not in (None, "yahoo") and self.below_operating_income(
+                        statement, (series.get(definition) or {}).get(kind) or {}):
+                    # Interactive Brokers: Yahoo's twelve-month total is net of interest expense, but its statement's
+                    # operating income ($8.8B) is before it, above net revenue ($6.2B): margins over 100% left the
+                    # model without a growth figure. A definition that breaks the statement's own lines is not used.
+                    self._log("warning", f"{definition} would put operating income above revenue for {self.ticker}; "
+                                         f"not used")
+                    definition = None
+                self.__dict__["revenue_definition"] = definition
+            by_tag = {tag: entry.get(kind) or {} for tag, entry in series.items()}
+            record("Total Revenue", self.fill_total_revenue(statement, by_tag, self.__dict__["revenue_definition"]))
+        record("EBITDA", self.fill_ebitda(statement))
+        missing = [line for line in lq.SEC_PER_SHARE_LINES
+                   if any(not self._finite(r.get(line)) and self._finite(r.get("Net Income")) for r in rows)]
+        if missing and lq._cik(self.ticker):                   # the SEC has nothing for companies it does not list
+            if "splits" not in self.__dict__:
+                try:                                            # needed to adjust filings made before a split
+                    self.__dict__["splits"] = [(pd.Timestamp(when).date(), float(ratio)) for when, ratio
+                                               in self.yf_ticker.splits.items() if ratio and float(ratio) != 1.0]
+                except Exception as error:
+                    self.__dict__["splits"] = None
+                    self._log("warning", f"Split history unavailable for {self.ticker} ({type(error).__name__}): "
+                                         f"per-share lines left empty")
+            splits = self.__dict__["splits"]
+            if splits is not None:
+                for line in missing:
+                    tags, unit = lq.SEC_PER_SHARE_LINES[line]
+                    figures = self._sec_once((tags, unit), lambda tags=tags, unit=unit: lq.sec_figures_by_period(
+                        self.ticker, tags, unit, with_filed=True))
+                    record(line, self.fill_from_sec(statement, line, figures.get(kind) or {}, splits))
+        return statement
+
     @staticmethod
     def normalize_operating_cash_flow(statement: Dict[str, Any]) -> Dict[str, Any]:
         """Fill ``Operating Cash Flow`` from the provider's other names for it.
@@ -778,6 +1085,8 @@ class FinancialScraper:
                 )
                 if name == "cash_flow":
                     self.normalize_operating_cash_flow(result[name])
+                if name == "income_statement":
+                    self.complete_income_statement(result[name], quarterly=True)
             except Exception as error:
                 self._log(
                     "warning",
@@ -1560,7 +1869,9 @@ class FinancialScraper:
             "analyst_data_available": bool(data.get("analyst_data")),
             "ttm_bridge_current": (data.get("ttm_bridge") or {}).get("status") == "current",
         }
-        
+        if getattr(self, "income_fills", None):      # which figures VYNN filled in, and from what
+            summary["income_statement_filled"] = {line: dict(f) for line, f in self.income_fills.items()}
+
         return summary
     
     def _calculate_growth_rates(self, income_data: Dict, balance_data: Dict, cashflow_data: Dict, years: List[str]) -> Dict[str, Any]:
