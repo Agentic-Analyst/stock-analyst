@@ -1,5 +1,5 @@
 {
-  "_comment": "Expected publication outcome per basket name for the pre-deploy gate (scripts/valuation_canary_summary.py --expect). Change an entry only together with the engine change that explains it, and say why here. 2026-09-27: calibrated premium (3.24%) is the default. 2026-10-02: a sound model that well-covered analysts do not back is published with a confidence alert (FLAGGED) instead of withheld; WITHHELD now means the model itself supports no single value (a failed or contradicting method, stale statements, a method the company does not fit) and the answer is the range. 2026-11-19: TSLA moves to WITHHELD under the unconfirmed-outlier rule (2026-11-18); other DCF-only names far outside every analyst target would move the same way, so run the canary before release. 2026-11-19 (canary run old vs new, Duke job 13865086): AMD, PYPL, TEX also move to WITHHELD under the same rule; valuations unchanged for all 17. A healthy engine now publishes about 9-10 of 17, so the nightly floor is 0.41. 2026-11-19 (production host, live vs candidate same time): NVDA, META, SNDK updated to today's outcome, identical on the live worker (data drift).",
+  "_comment": "Expected publication outcome per basket name for the pre-deploy gate (scripts/valuation_canary_summary.py --expect). Change an entry only together with the engine change that explains it, and say why here. 2026-09-27: calibrated premium (3.24%) is the default. 2026-10-02: a sound model that well-covered analysts do not back is published with a confidence alert (FLAGGED) instead of withheld; WITHHELD now means the model itself supports no single value (a failed or contradicting method, stale statements, a method the company does not fit) and the answer is the range. 2026-11-19: TSLA moves to WITHHELD under the unconfirmed-outlier rule (2026-11-18); other DCF-only names far outside every analyst target would move the same way, so run the canary before release. 2026-11-19 (canary run old vs new, Duke job 13865086): AMD, PYPL, TEX also move to WITHHELD under the same rule; valuations unchanged for all 17. A healthy engine now publishes about 9-10 of 17, so the nightly floor is 0.41. 2026-11-19 (production host, live vs candidate same time): NVDA, META, SNDK updated to today's outcome, identical on the live worker (data drift). 2026-12-08 (production host, with the fill for the six income lines Yahoo stopped sending on 7 Dec, which the live worker cannot value without): META accepts PUBLISHED or FLAGGED, because it sits on the half-coverage line and flips with the price; its inputs matched 3 Dec apart from the price and the risk-free rate. The other 16 kept their 3 Dec outcomes.",
   "NVDA": {
     "status": "FLAGGED",
     "why": "Data drift, not an engine change: on 2026-11-19 the live worker (sha256:aa4948af) and the candidate gave this same outcome side by side on the production host. DCF about +148% vs the Street's +69% (55 analysts): published with a confidence alert because the Street covers less than the model's gap. Was PUBLISHED."
@@ -9,8 +9,11 @@
     "why": "DCF about +14% with the calibrated premium; the Street (+12%) corroborates if it lands above 15%."
   },
   "META": {
-    "status": "PUBLISHED",
-    "why": "Data drift, not an engine change: on 2026-11-19 the live worker (sha256:aa4948af) and the candidate gave this same outcome side by side on the production host. DCF about +73% vs the Street's +42%: the Street now covers enough of the gap to publish without an alert. Was FLAGGED."
+    "status": [
+      "PUBLISHED",
+      "FLAGGED"
+    ],
+    "why": "On the line between the two, so the price decides: it publishes without an alert only while the Street's average target covers at least half of the model's gap to the price. 3 Dec 2026: model +58%, Street +30.6% at $646.30, PUBLISHED. 8 Dec 2026: model +58%, Street +27.4% at $662.86 with the same $844.26 target, FLAGGED; every statement figure and model input matched 3 Dec apart from the price and the risk-free rate (4.84% to 4.77%). Earlier: FLAGGED before 2026-11-19, PUBLISHED from then (data drift, live and candidate side by side)."
   },
   "GOOGL": {
     "status": "PUBLISHED",
